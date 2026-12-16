@@ -269,3 +269,47 @@ happen to have just changed.
   backstop still rebuilds a HUD that genuinely failed to present.
   **Lesson:** a liveness predicate and a readiness predicate are not the same
   check. Reusing one for both guarantees a false positive at one of the sites.
+
+## Liquid Glass HUD: "authentic" and "visible" are different targets (2026-12-15)
+
+Asked to move the HUD to Apple's new Glass design, the obvious change is to
+swap the card's background:
+
+```swift
+-.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, …))
++.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, …))
+```
+
+That compiles, links, runs — and the user reported seeing no change at all.
+
+- **`.glassEffect(.regular)` is far more transparent than `.ultraThinMaterial`.**
+  Glass mostly *blurs* its backdrop; ultraThin material also dims and
+  desaturates it. Over a smooth or flat background — which is most of what a
+  dictation HUD sits on — blurring changes almost nothing, so the panel looks
+  the way it always did (or, over a gradient, like its background vanished).
+  A correct Liquid Glass implementation can be nearly imperceptible.
+
+- **The design language is the composition, not the material.** What reads as
+  "the new Apple design" is several *separate* glass elements floating in a
+  `GlassEffectContainer` — here an indicator puck, the transcript bar, and a
+  puck per badge — not one slab with a new fill. Switching to that was
+  instantly recognisable where the material swap was invisible.
+
+- **`GlassEffectContainer` forces a layout split, not a modifier.** It needs
+  `@available(macOS 26.0, *)` on the declaration, so with a macOS 14 floor the
+  HUD carries two sibling layouts (`glassLayout` / `legacyLayout`) rather than
+  one layout wearing a conditional modifier.
+
+- **Both layouts must have the SAME fitting size.** `makePanel()` calls
+  `setContentSize(hosting.fittingSize)` exactly once and the panel is cached
+  for the app's lifetime, so a footprint that varies with which badges are
+  visible would clip the moment one appeared mid-session. Measured, not
+  assumed: all 8 combinations (2 layouts × none/engine/isolation/both) are
+  568 x 148, unchanged from before. The transcript bar absorbs badge width.
+
+**Lesson:** for a visual change, a green build proves nothing — `#available`
+was true, the symbols were linked, and it still looked identical. Render the
+old and new side by side over a *realistic* backdrop before declaring it done.
+A throwaway harness that rebuilds the real panel configuration (borderless,
+non-activating, clear, `.statusBar`, `hasShadow = false`) and screencaptures
+it answers in one shot what a build log never will.

@@ -1,6 +1,23 @@
 import SwiftUI
 
 /// The content of the floating overlay shown while dictating.
+///
+/// Two layouts, chosen by OS version:
+///
+/// * macOS 26+ — Apple's Liquid Glass. The HUD is composed as separate glass
+///   elements (indicator puck, transcript bar, badge pucks) inside a
+///   `GlassEffectContainer`, which is what actually reads as the new design
+///   language. Simply swapping `.ultraThinMaterial` for `.glassEffect` on the
+///   old single slab is authentic but near-invisible in practice: regular glass
+///   is much more transparent than ultraThin material, so over the fairly flat
+///   backgrounds a dictation HUD usually sits on, the change doesn't register.
+/// * macOS 14–25 — the original material card, unchanged.
+///
+/// BOTH layouts must produce the SAME fitting size (568 x 148). The panel is
+/// built once and `setContentSize(hosting.fittingSize)` is called only at
+/// creation (see OverlayController.makePanel), and the view graph is cached for
+/// the app's lifetime — so a layout whose size depends on which badges happen
+/// to be visible would be clipped the moment one appeared mid-session.
 struct DictationHUD: View {
     @ObservedObject var transcriber: StreamingTranscriber
     @ObservedObject var controller: DictationController
@@ -10,68 +27,135 @@ struct DictationHUD: View {
     @ObservedObject private var live = HUDLiveState.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var caretOpacity: Double = 1
+    @Namespace private var glassNamespace
+
+    /// Fixed geometry shared by both layouts, so the cached panel's content
+    /// size stays correct no matter which badges are showing.
+    private static let cardWidth: CGFloat = 520
+    private static let textHeight: CGFloat = 72   // ~4 lines; longer text scrolls
+    private static let puck: CGFloat = 52         // indicator / badge glass circles
 
     var body: some View {
+        layout
+            // Transparent margin so the card's own shadow isn't clipped by the
+            // (shadowless, clear) window edge — see OverlayController.makePanel.
+            .padding(24)
+    }
+
+    @ViewBuilder
+    private var layout: some View {
+        if #available(macOS 26.0, *) {
+            glassLayout
+        } else {
+            legacyLayout
+        }
+    }
+
+    // MARK: - Liquid Glass (macOS 26+)
+
+    @available(macOS 26.0, *)
+    private var glassLayout: some View {
+        GlassEffectContainer(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                puck { indicator }
+                    .glassEffectID("indicator", in: glassNamespace)
+
+                transcript
+                    .frame(height: Self.textHeight)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                    .glassEffectID("transcript", in: glassNamespace)
+
+                // Badges become their own floating pucks. The transcript bar
+                // takes the remaining width, so the overall 520pt footprint is
+                // unchanged whether or not a badge is present.
+                if controller.sessionEngineKind == .apple {
+                    puck { engineSymbol }
+                        .glassEffectID("engine", in: glassNamespace)
+                }
+                if transcriber.voiceIsolationActive {
+                    puck { isolationSymbol }
+                        .glassEffectID("isolation", in: glassNamespace)
+                }
+            }
+            .frame(width: Self.cardWidth)
+        }
+    }
+
+    /// A circular glass element sized so a row of them lines up with the bar.
+    @available(macOS 26.0, *)
+    private func puck<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .frame(width: 30, height: 30)
+            .padding((Self.puck - 30) / 2)
+            .glassEffect(.regular, in: Circle())
+    }
+
+    // MARK: - Material card (macOS 14–25)
+
+    private var legacyLayout: some View {
         HStack(alignment: .top, spacing: 12) {
             indicator
                 .frame(width: 24, height: 24)
                 .padding(.top, 1)
 
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    Text(hudText)
-                        .font(.system(size: 15, weight: .medium, design: .rounded))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .id(Self.textAnchor)
-                        .onAppear {
-                            guard !reduceMotion else { return }
-                            withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-                                caretOpacity = 0.4   // never fades to near-invisible
-                            }
-                        }
-                }
-                .frame(height: 72) // ~4 lines; longer text scrolls
-                .onChange(of: displayText) {
-                    // Pin to the bottom as dictation grows. Instant (no animation):
-                    // an animated scroll re-firing on every ~8/sec update stacked
-                    // into a continuous vertical shimmer once text filled the box.
-                    proxy.scrollTo(Self.textAnchor, anchor: .bottom)
-                }
-            }
+            transcript.frame(height: Self.textHeight)
 
             if controller.sessionEngineKind == .apple {
-                engineBadge
+                engineSymbol.padding(.top, 3)
             }
             if transcriber.voiceIsolationActive {
-                isolationBadge
+                isolationSymbol.padding(.top, 2)
             }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
-        .frame(width: 520)
+        .frame(width: Self.cardWidth)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(.white.opacity(0.12), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
-        // Transparent margin so the card's own shadow isn't clipped by the
-        // (shadowless, clear) window edge — see OverlayController.makePanel.
-        .padding(24)
     }
 
+    // MARK: - Shared pieces
+
     private static let textAnchor = "hud-text"
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                Text(hudText)
+                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .id(Self.textAnchor)
+                    .onAppear {
+                        guard !reduceMotion else { return }
+                        withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
+                            caretOpacity = 0.4   // never fades to near-invisible
+                        }
+                    }
+            }
+            .onChange(of: displayText) {
+                // Pin to the bottom as dictation grows. Instant (no animation):
+                // an animated scroll re-firing on every ~8/sec update stacked
+                // into a continuous vertical shimmer once text filled the box.
+                proxy.scrollTo(Self.textAnchor, anchor: .bottom)
+            }
+        }
+    }
 
     /// Passive indicator that this session runs on the Apple Speech engine —
     /// its absence means Whisper (default, or the automatic language fallback),
     /// so a silent fallback is visible at a glance.
-    private var engineBadge: some View {
+    private var engineSymbol: some View {
         Image(systemName: "apple.logo")
-            .font(.system(size: 12, weight: .medium))
+            .font(.system(size: 13, weight: .medium))
             .foregroundStyle(.secondary)
-            .padding(.top, 3)
             .help("Apple Speech engine for this session")
             .accessibilityLabel("Apple Speech engine for this session")
     }
@@ -79,11 +163,10 @@ struct DictationHUD: View {
     /// Passive indicator that this session is capturing with noise reduction on.
     /// Read-only — the HUD is a non-activating panel that must never take focus or
     /// clicks, so this only reports state; the toggle lives in the menu/Settings.
-    private var isolationBadge: some View {
+    private var isolationSymbol: some View {
         Image(systemName: "waveform.badge.mic")
-            .font(.system(size: 13, weight: .medium))
+            .font(.system(size: 14, weight: .medium))
             .foregroundStyle(Color.brand)
-            .padding(.top, 2)
             .help("Voice Isolation on for this mic")
             .accessibilityLabel("Voice Isolation on for this mic")
     }
