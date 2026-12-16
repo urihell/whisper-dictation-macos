@@ -39,3 +39,10 @@ lessons — read before touching the audio path).
 ## Someday
 - [ ] UI localization (the app transcribes 7 languages; its UI is English).
 - [ ] Homebrew cask (best after notarization).
+
+- [ ] Re-measure live-decode latency with `vocabularyBiasing` on, now that
+      WhisperKit 1.x has removed the KV-cache prefill model that justified
+      defaulting it off. If the cost is now negligible, default it on.
+- [ ] Consider adopting `AudioStreamTranscriber(inputDeviceID:)` (new in 1.1.1)
+      in place of `SelectableInputAudioProcessor`'s nil-substitution. Only worth
+      it alongside a broader capture-path cleanup — VPIO still needs the wrapper.

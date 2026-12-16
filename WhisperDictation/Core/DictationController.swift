@@ -159,15 +159,7 @@ final class DictationController: ObservableObject {
     }
 
     static func friendlyModelName(_ id: String) -> String {
-        switch id {
-        case "openai_whisper-tiny": return "Tiny"
-        case "openai_whisper-base": return "Base"
-        case "openai_whisper-small": return "Small"
-        case "openai_whisper-medium": return "Medium"
-        case "openai_whisper-large-v3-v20240930_turbo_632MB": return "Large v3 Turbo"
-        case "openai_whisper-large-v3": return "Large v3"
-        default: return id
-        }
+        WhisperModelCatalog.friendlyName(id)
     }
 
     var isActive: Bool { state != .idle }

@@ -79,8 +79,13 @@ Open **Settings** from the menu bar icon:
 
 - **Shortcut** — record your dictation hotkey, or pick a single-key / double-tap
   trigger.
-- **Model** — pick a size (`base` is a good start; `large-v3` / `large-v3 turbo`
-  for best multilingual accuracy). Downloads on first use.
+- **Model** — pick a size. **Base** (147 MB) is a good start; **Large v3 Turbo
+  (light)** (550 MB) is the best accuracy-per-megabyte for non-English, and
+  **Small (English)** (218 MB) beats same-size multilingual models when you force
+  English. Downloads on first use. The list is curated to models that are the
+  best choice for *some* workload — Whisper's Medium is omitted because Large v3
+  Turbo is smaller, faster *and* more accurate; if you already selected Medium or
+  the uncompressed Small, they keep working and Settings suggests the upgrade.
 - **General** — trigger mode, language, "type directly vs. paste," press-Return-
   after-insert, optional cleanup, and launch at login.
 - **Dictionary** — custom vocabulary terms and heard → corrected replacements.

@@ -91,12 +91,15 @@ final class OverlayController {
     func show() {
         hideGeneration += 1   // invalidate any in-flight hide completion
         // The panel is cached for the app's lifetime (deliberately — its view
-        // graph must never tear down, see HUDLiveState). But a window object
-        // can be orphaned by the window server across sleep/wake or a display
-        // reconfiguration: it still answers isVisible == true while belonging
-        // to no screen, and ordering it front does nothing you can see. Detect
-        // that up front and rebuild rather than animating a ghost.
-        if let existing = panel, !Self.isHealthy(existing) {
+        // graph must never tear down, see HUDLiveState). But a window object can
+        // be orphaned by the window server across sleep/wake or a display
+        // reconfiguration, leaving a frame that lands on no screen; ordering that
+        // front does nothing you can see. Check only STRUCTURE here — the panel
+        // is supposed to be hidden and transparent at this point, so a
+        // visibility test would condemn every healthy panel (it did: v1.12.1
+        // rebuilt the HUD on every dictation). Presentation is verified after
+        // the fade, by scheduleVisibilityBackstop.
+        if let existing = panel, !Self.isStructurallySound(existing) {
             Log.error("HUD: cached panel unhealthy before show (\(Self.describe(existing))) — rebuilding.")
             existing.orderOut(nil)
             panel = nil
@@ -138,12 +141,28 @@ final class OverlayController {
     /// a display change), while sized zero (SwiftUI laid out to nothing), or
     /// while positioned outside every screen. Each of those is an invisible
     /// HUD that the old check waved through without a word.
-    private static func isHealthy(_ panel: NSPanel) -> Bool {
-        guard panel.isVisible, panel.alphaValue >= 0.9 else { return false }
+    /// Whether the panel still belongs to the desktop's geometry: real size, and
+    /// a frame that lands on some screen.
+    ///
+    /// Deliberately says NOTHING about `isVisible` or `alphaValue`. Before
+    /// `show()` a cached panel is legitimately hidden and fully transparent from
+    /// the previous session, so demanding visibility there declared every healthy
+    /// panel orphaned and rebuilt it on EVERY dictation — defeating the cached
+    /// view graph that `HUDLiveState` exists to protect, and logging an error
+    /// each time. Use this pre-show; use `isPresented` once it should be up.
+    private static func isStructurallySound(_ panel: NSPanel) -> Bool {
         let frame = panel.frame
         guard frame.width > 1, frame.height > 1 else { return false }
-        guard panel.screen != nil else { return false }
         return NSScreen.screens.contains { $0.frame.intersects(frame) }
+    }
+
+    /// Whether the panel is genuinely presented to the user right now. Only
+    /// meaningful AFTER show() has had time to land, so this is the backstop's
+    /// predicate, never the pre-show gate.
+    private static func isPresented(_ panel: NSPanel) -> Bool {
+        guard panel.isVisible, panel.alphaValue >= 0.9 else { return false }
+        guard panel.screen != nil else { return false }
+        return isStructurallySound(panel)
     }
 
     private static func describe(_ panel: NSPanel) -> String {
@@ -161,7 +180,7 @@ final class OverlayController {
         let work = DispatchWorkItem { [weak self] in
             guard let self, let panel = self.panel else { return }
             guard DictationController.shared.isActive else { return }
-            guard !Self.isHealthy(panel) else { return }
+            guard !Self.isPresented(panel) else { return }
             Log.error("HUD backstop: panel not presented after show() — \(Self.describe(panel)). Rebuilding.")
             panel.orderOut(nil)
             self.panel = nil

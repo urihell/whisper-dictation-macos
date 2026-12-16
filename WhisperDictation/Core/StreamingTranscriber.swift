@@ -87,6 +87,19 @@ final class StreamingTranscriber: ObservableObject {
     private var streamer: AudioStreamTranscriber?
     private var streamTask: Task<Void, Never>?
     private var backgroundLoad: Task<Void, Never>?
+    /// Monotonic id for the download whose progress may still be published.
+    ///
+    /// `WhisperKit.download`'s progress callback fires on an arbitrary thread and
+    /// hops to the main actor via an unstructured `Task`, so those writes are
+    /// UNORDERED with respect to the `loadProgress = nil` that runs once the
+    /// download returns. A straggler landing after the nil pins the bar at a
+    /// non-nil value for the rest of the process, and the HUD then claims
+    /// "Downloading model… 100%" on every dictation. Bumped on entry and again
+    /// immediately before clearing, so late writes are identifiably stale.
+    ///
+    /// Only the `reportsProgress` path participates: a background Neural-Engine
+    /// upgrade must not retire a concurrent foreground load's generation.
+    private var progressGeneration = 0
     /// Bumped on every session stop/teardown. `start()` captures it before its
     /// async model load and bails if it changed during the await — so a session
     /// that was cancelled (push-to-talk release, Escape) while the first model was
@@ -149,10 +162,10 @@ final class StreamingTranscriber: ObservableObject {
     private var vadSessionToken = 0
     private var fedSamples = 0
 
-    private static let placeholder = "Waiting for speech..."
+    private nonisolated static let placeholder = "Waiting for speech..."
     /// Segments whose no-speech probability exceeds this are dropped (Whisper's
     /// default). Kept conservative so a real but quiet word is never filtered.
-    private static let noSpeechThreshold: Float = 0.6
+    private nonisolated static let noSpeechThreshold: Float = 0.6
 
     var isLoaded: Bool { whisperKit != nil }
 
@@ -171,7 +184,11 @@ final class StreamingTranscriber: ObservableObject {
         // Download (or resolve a cached copy) explicitly so we can surface real
         // progress — first-run downloads are large and otherwise look frozen. An
         // already-downloaded model resolves near-instantly (progress jumps to 1).
-        if reportsProgress { loadProgress = 0 }
+        if reportsProgress {
+            progressGeneration &+= 1
+            loadProgress = 0
+        }
+        let generation = progressGeneration
         do {
             _ = try await WhisperKit.download(
                 variant: modelName,
@@ -179,16 +196,25 @@ final class StreamingTranscriber: ObservableObject {
             ) { [weak self] progress in
                 guard reportsProgress else { return }
                 let fraction = progress.fractionCompleted
-                Task { @MainActor in self?.loadProgress = fraction }
+                Task { @MainActor in
+                    guard let self, self.progressGeneration == generation else { return }
+                    self.loadProgress = fraction
+                }
             }
         } catch {
-            if reportsProgress { loadProgress = nil }
+            if reportsProgress {
+                progressGeneration &+= 1
+                loadProgress = nil
+            }
             throw error
         }
         // Download done; the remaining time is the one-time Core ML compile, which
         // reports no progress. Clear the determinate bar and mark the start of the
         // "optimizing" phase so the UI can show an indeterminate bar + elapsed time.
         if reportsProgress {
+            // Retire this download's generation BEFORE clearing, so a progress
+            // callback still in flight is dropped instead of resurrecting the bar.
+            progressGeneration &+= 1
             loadProgress = nil
             optimizingSince = Date()
         }
@@ -333,12 +359,26 @@ final class StreamingTranscriber: ObservableObject {
         if whisperKit == nil {
             isModelLoading = true
             defer { isModelLoading = false }
-            let wk = try await makeWhisperKit(desired)
-            whisperKit = wk
-            loadedModelName = desired
-            loadedModel = desired
-            loadedOnNeuralEngine = false
-            startNeuralEngineUpgradeIfWanted()
+            // A background load of this EXACT model may already be in flight —
+            // `preloadModel()` starts one at launch. `whisperKit == nil` means
+            // "nothing usable yet", NOT "nothing in flight", so triggering
+            // dictation in that window used to start a second, concurrent full
+            // load of the same model: duplicated Core ML work, and twice the
+            // in-flight download-progress callbacks. Join the existing one.
+            if loadingModel == desired, let inflight = backgroundLoad {
+                Log.info("ensureUsableModel — joining in-flight load of '\(desired)'")
+                await inflight.value
+            }
+            // Still nothing usable? That load failed or was cancelled (or there
+            // never was one) — load it ourselves.
+            if whisperKit == nil {
+                let wk = try await makeWhisperKit(desired)
+                whisperKit = wk
+                loadedModelName = desired
+                loadedModel = desired
+                loadedOnNeuralEngine = false
+                startNeuralEngineUpgradeIfWanted()
+            }
         } else if loadedModelName != desired {
             requestModel(desired)
         }
@@ -873,7 +913,7 @@ final class StreamingTranscriber: ObservableObject {
     /// Whisper's silence hallucinations — multilingual phrase + caption-credit
     /// matching lives in `HallucinationFilter`. Used per-segment and as a
     /// backstop when nothing was confirmed.
-    private static func isLikelySilenceHallucination(_ text: String) -> Bool {
+    private nonisolated static func isLikelySilenceHallucination(_ text: String) -> Bool {
         HallucinationFilter.isLikelySilenceHallucination(text)
     }
 
@@ -888,7 +928,7 @@ final class StreamingTranscriber: ObservableObject {
     /// behavior. `timeOffset` maps segment-relative times onto the session-audio
     /// clock (the stop() tail re-decode produces segments timed from the tail's
     /// start, not the session's).
-    private static func isSpeechSegment(
+    private nonisolated static func isSpeechSegment(
         _ seg: TranscriptionSegment,
         vad: SpeechActivityDetector?,
         timeOffset: Double = 0
@@ -992,7 +1032,7 @@ final class StreamingTranscriber: ObservableObject {
     /// whitespace — so only the dictated words remain. Runs on every streaming
     /// update, so the regexes are compiled once (statics below) rather than
     /// per-call.
-    private static func clean(_ text: String) -> String {
+    private nonisolated static func clean(_ text: String) -> String {
         var s = text
         for regex in nonSpeechRegexes {
             s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
@@ -1001,7 +1041,7 @@ final class StreamingTranscriber: ObservableObject {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static let nonSpeechRegexes: [NSRegularExpression] = [
+    private nonisolated static let nonSpeechRegexes: [NSRegularExpression] = [
         "<\\|[^|]*\\|>",          // Whisper special tokens, e.g. <|startoftranscript|>
         "\\[[^\\]]*\\]",          // square-bracket tags, e.g. [BLANK_AUDIO], [SILENCE], [Music]
         // parenthesized sound descriptions, e.g. (background noise), (upbeat music)
@@ -1010,5 +1050,5 @@ final class StreamingTranscriber: ObservableObject {
         "[♪♫🎵🎶]",               // musical notes
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
-    private static let whitespaceRegex = try! NSRegularExpression(pattern: "\\s+")
+    private nonisolated static let whitespaceRegex = try! NSRegularExpression(pattern: "\\s+")
 }

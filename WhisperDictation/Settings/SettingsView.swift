@@ -334,17 +334,29 @@ struct SettingsView: View {
                 }
             }
             Picker("Whisper model", selection: $settings.modelName) {
-                Text("Tiny — fastest, lowest accuracy").tag("openai_whisper-tiny")
-                Text("Base — fast, decent").tag("openai_whisper-base")
-                Text("Small — balanced").tag("openai_whisper-small")
-                Text("Medium — accurate").tag("openai_whisper-medium")
-                Text("Large v3 Turbo — best for other languages, fast").tag("openai_whisper-large-v3-v20240930_turbo_632MB")
-                Text("Large v3 — most accurate, slowest").tag("openai_whisper-large-v3")
+                ForEach(WhisperModelCatalog.pickerModels(selected: settings.modelName)) { model in
+                    Text(model.pickerLabel).tag(model.id)
+                }
             }
             .onChange(of: settings.modelName) {
                 // Load the new model in the background; keep using the current
                 // one until it's ready (large models take minutes to compile).
                 DictationController.shared.transcriber.requestModel(settings.modelName)
+            }
+
+            // Flags a selection that is superseded, or an English-only model
+            // paired with Auto-detect, a non-English language, or a non-English
+            // per-app profile — the ways the picker can hold a technically
+            // valid but wrong choice.
+            if let advice = WhisperModelCatalog.advisory(
+                for: settings.modelName,
+                languageCode: settings.forcedLanguageCode,
+                profileLanguages: settings.appProfiles.compactMap(\.language)
+            ) {
+                Label(advice, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let loading = transcriber.loadingModel {

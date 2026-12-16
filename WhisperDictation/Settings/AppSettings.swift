@@ -256,7 +256,7 @@ final class AppSettings: ObservableObject {
 
     private init() {
         triggerMode = TriggerMode(rawValue: defaults.string(forKey: Keys.triggerMode) ?? "") ?? .toggle
-        modelName = defaults.string(forKey: Keys.modelName) ?? "openai_whisper-base"
+        modelName = defaults.string(forKey: Keys.modelName) ?? WhisperModelCatalog.defaultModelID
         transcriptionEngine = TranscriptionEngine(rawValue: defaults.string(forKey: Keys.transcriptionEngine) ?? "") ?? .whisper
         appleDictationModel = defaults.object(forKey: Keys.appleDictationModel) as? Bool ?? false
         appProfiles = (defaults.data(forKey: Keys.appProfiles))

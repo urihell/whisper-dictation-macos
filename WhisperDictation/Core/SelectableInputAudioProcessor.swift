@@ -421,11 +421,11 @@ final class SelectableInputAudioProcessor: AudioProcessing, @unchecked Sendable 
 
     // MARK: - Static passthrough
 
-    static func loadAudio(fromPath audioFilePath: String, channelMode: AudioInputConfig.ChannelMode, startTime: Double?, endTime: Double?, maxReadFrameSize: AVAudioFrameCount?) throws -> AVAudioPCMBuffer {
+    static func loadAudio(fromPath audioFilePath: String, channelMode: AudioInputOptions.ChannelMode, startTime: Double?, endTime: Double?, maxReadFrameSize: AVAudioFrameCount?) throws -> AVAudioPCMBuffer {
         try AudioProcessor.loadAudio(fromPath: audioFilePath, channelMode: channelMode, startTime: startTime, endTime: endTime, maxReadFrameSize: maxReadFrameSize)
     }
 
-    static func loadAudio(at audioPaths: [String], channelMode: AudioInputConfig.ChannelMode) async -> [Result<[Float], Swift.Error>] {
+    static func loadAudio(at audioPaths: [String], channelMode: AudioInputOptions.ChannelMode) async -> [Result<[Float], Swift.Error>] {
         await AudioProcessor.loadAudio(at: audioPaths, channelMode: channelMode)
     }
 

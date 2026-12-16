@@ -182,3 +182,90 @@
 - `installTap` with a 0 Hz / 0 ch format raises an ObjC exception → SIGABRT. It happens when the system default input changes mid-setup (USB/Continuity mic hot-plug, virtual device rebuild), even with "System default" selected.
 - A pre-flight format probe can't close the race. Wrap engine/tap setup in `ObjCExceptionCatcher` (`SelectableInputAudioProcessor.catchingAudioExceptions`) and retry once.
 - Diagnose: `/usr/bin/log show --predicate 'process == "WhisperDictation"'` around the crash, then look for `no object with given ID` / `device change from X to Y`.
+## WhisperKit 0.18 → Argmax OSS SDK 1.1.1 migration (2026-12-15)
+- The package **moved repos**: `argmaxinc/WhisperKit` → `argmaxinc/argmax-oss-swift`
+  at 1.0.0 ("Argmax Open-Source SDK"). It still vends a library product named
+  `WhisperKit`, so `import WhisperKit` and the XcodeGen `product:` line are
+  unchanged — only the `url:` and the version pin move. Note `from: "0.9.0"`
+  silently **capped us below 1.0.0**, so we sat on 0.18.0 without any signal.
+- Dependency graph collapsed: swift-transformers, swift-collections, swift-crypto,
+  swift-jinja, swift-asn1 and yyjson are all gone (only swift-argument-parser
+  remains). Tokenization moved in-tree.
+- **The one real source break:** `AudioStreamTranscriberCallback` became
+  `@Sendable`, so the state-change closure no longer inherits `@MainActor` from
+  the enclosing class. Every `Self.foo` the closure touched started failing with
+  *"call to main actor-isolated static method in a synchronous nonisolated
+  context."* Fix: mark the pure helpers (and the static `let`s they read)
+  `nonisolated` — `clean`, `isSpeechSegment`, `isLikelySilenceHallucination`,
+  `placeholder`, `noSpeechThreshold`, `nonSpeechRegexes`, `whitespaceRegex`.
+  They were always actor-independent; 0.x just never made us say so.
+- `AudioProcessing` is **byte-identical** between 0.18.0 and 1.1.1, so
+  `SelectableInputAudioProcessor` needed no structural change — only the
+  `AudioInputConfig` → `AudioInputOptions` rename (old name is a deprecated
+  typealias) in the static passthrough.
+- `DecodingOptions` dropped `usePrefillCache` and fixed the `supressTokens` typo
+  (→ `suppressTokens`). We used neither. `transcribe(audioArray:decodeOptions:)`
+  lost its `TranscriptionResult?` overload, which *removed* an ambiguity — our
+  `[TranscriptionResult]` call site resolves the same.
+- **The KV-cache prefill model is gone in 1.x** — no `TextDecoderContextPrefill
+  .mlmodelc`, no `usePrefillCache`. That was the stated reason `vocabularyBiasing`
+  defaults off for live decodes; the rationale is now only "prompt tokens lengthen
+  the decoder context." Worth re-measuring before trusting the old default.
+- `AudioStreamTranscriber` now accepts `inputDeviceID:` natively — the gap that
+  originally forced `SelectableInputAudioProcessor`'s nil-substitution trick.
+  **Deliberately not adopted:** the wrapper is still required for VPIO (Voice
+  Processing must be enabled before the engine starts) and for warm-idle adoption,
+  and the nil-substitution is harmless. Rewiring device resolution would mean
+  re-validating the whole capture path for no user-visible gain.
+
+## "Downloading model… 100%" on every dictation (2026-12-15)
+Three separate defects, surfaced together by a 205s ANE recompile that widened
+the window in which they could interact.
+
+**Mis-diagnosis worth remembering:** that recompile was first blamed on
+WhisperKit 1.x changing the model cache path. Wrong — `NeuralEngineUpgradePlan`
+(v1.13.2) already had the real cause: the ANE compile cache is invalidated
+**whenever the app binary changes**, i.e. on every update, upgrade or not. Check
+the repo's own prior art before attributing a symptom to the dependency you
+happen to have just changed.
+
+- **`loadProgress` late-write race (the reported symptom).**
+  `WhisperKit.download`'s progress callback fires on an arbitrary thread and
+  hops to the main actor via an unstructured `Task { @MainActor in … }`. Those
+  writes are **unordered** with respect to the `loadProgress = nil` that runs
+  after `download` returns, so a straggler lands *after* the nil and pins the
+  value at ~1.0 **for the life of the process**. `DictationHUD` renders
+  "Downloading model… \(p*100)%" whenever `loadProgress != nil` during
+  `.preparing` — so every later dictation claimed to be re-downloading a model
+  that was already on disk and loaded. Nothing was actually downloading.
+  **Fix:** a `progressGeneration` counter, captured by the callback and bumped
+  both on entry and immediately *before* clearing, so late writes are
+  identifiably stale and dropped.
+  **Lesson:** any `Task { @MainActor in … }` inside a progress/completion
+  callback is an unordered write. If a later line clears the same state, you
+  have a race — gate it by generation, don't assume callback ordering.
+
+- **Duplicate concurrent load of the same model.**
+  `ensureUsableModel` gated on `whisperKit == nil`, but `preloadModel()` loads
+  in the *background*, leaving `whisperKit` nil for the whole (multi-minute)
+  compile. Triggering dictation in that window started a SECOND full load of
+  the same model — duplicate Core ML work and twice the in-flight progress
+  callbacks, which is what made the race above fire. **Fix:** if
+  `loadingModel == desired`, `await backgroundLoad.value` instead of starting
+  another; fall through to a fresh load only if that one failed.
+  **Lesson:** `whisperKit == nil` means "nothing usable", NOT "nothing in
+  flight". Check the in-flight state too.
+
+- **v1.12.1's HUD health check condemned healthy panels (self-inflicted).**
+  `show()` called the same `isHealthy()` the post-show backstop used, and that
+  predicate requires `isVisible && alphaValue >= 0.9`. Before `show()` a cached
+  panel is *supposed* to be hidden and transparent from the previous session, so
+  the check failed **every time** — rebuilding the NSPanel + NSHostingView on
+  every single dictation (exactly what the lifetime cache and `HUDLiveState`
+  exist to prevent) and logging `[ERROR] cached panel unhealthy before show` on
+  each one. **Fix:** split into `isStructurallySound` (frame sane + lands on a
+  screen — the pre-show gate) and `isPresented` (that plus visible/opaque/
+  `screen != nil` — the post-show backstop). The healing path is unchanged: the
+  backstop still rebuilds a HUD that genuinely failed to present.
+  **Lesson:** a liveness predicate and a readiness predicate are not the same
+  check. Reusing one for both guarantees a false positive at one of the sites.
